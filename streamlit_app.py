@@ -1,219 +1,451 @@
-import math
-import urllib.request
-import json
-from datetime import datetime, timezone
 
-import pandas as pd
 import streamlit as st
+import pandas as pd
+import urllib.request
+import urllib.parse
+import json
+import math
+import html
+from datetime import datetime, timedelta, timezone
 
 st.set_page_config(
-    page_title="Binodex AI Trading Dashboard",
+    page_title="Binodex AI Trading Terminal",
     page_icon="📈",
-    layout="wide",
+    layout="wide"
 )
 
-API = "https://api.coingecko.com/api/v3"
+# ---------------- CONFIGURATION ----------------
 
-st.markdown(
-    """
-    <style>
-    .main {background-color: #0b1220;}
-    [data-testid="stMetric"] {
-        background: #121d30;
-        border: 1px solid #26364f;
-        padding: 14px;
-        border-radius: 12px;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+PAIRS = {
+    "AUD/USD": "AUDUSD=X",
+    "NZD/USD": "NZDUSD=X",
+    "EUR/USD": "EURUSD=X",
+    "GBP/USD": "GBPUSD=X",
+    "USD/JPY": "JPY=X"
+}
 
-st.title("📈 Binodex AI Trading Dashboard")
-st.caption("Live public crypto market data • AI-style indicators • Paper trading only")
-st.warning(
-    "PAPER TRADING ONLY — this dashboard does not connect to Binodex, place orders, "
-    "or use real money. Signals are educational indicators, not financial advice."
-)
+st.markdown("""
+<style>
+.stApp {background:#101827;color:white}
+[data-testid="stSidebar"] {background:#182337}
+h1,h2,h3,p,label {color:white}
+div.stButton > button {
+    border-radius:9px;
+    height:48px;
+    font-weight:bold;
+}
+.metric-card {
+    background:#1d2b40;
+    padding:16px;
+    border-radius:12px;
+    border:1px solid #34445c;
+}
+.signal {
+    background:#1d2b40;
+    padding:18px;
+    border-radius:12px;
+    text-align:center;
+}
+</style>
+""", unsafe_allow_html=True)
 
-@st.cache_data(ttl=60)
-def get_market():
+# ---------------- MARKET DATA ----------------
+
+@st.cache_data(ttl=15)
+def get_prices(pair, interval):
+    ticker = PAIRS[pair]
     url = (
-        f"{API}/coins/markets?vs_currency=usd&order=market_cap_desc"
-        "&per_page=20&page=1&sparkline=false&price_change_percentage=24h"
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        + urllib.parse.quote(ticker, safe="=")
+        + f"?range=1d&interval={interval}"
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "BinodexDashboard/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as response:
-        return json.loads(response.read().decode("utf-8"))
 
-@st.cache_data(ttl=300)
-def get_history(coin_id, days=7):
-    url = f"{API}/coins/{coin_id}/market_chart?vs_currency=usd&days={days}"
-    req = urllib.request.Request(url, headers={"User-Agent": "BinodexDashboard/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as response:
-        raw = json.loads(response.read().decode("utf-8"))
-    return pd.DataFrame(raw.get("prices", []), columns=["timestamp", "price"])
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0"}
+    )
 
-def money(value):
-    return f"${value:,.2f}"
+    with urllib.request.urlopen(request, timeout=12) as response:
+        data = json.loads(response.read())
+
+    result = data["chart"]["result"][0]
+    quote = result["indicators"]["quote"][0]
+
+    df = pd.DataFrame({
+        "Time": pd.to_datetime(result["timestamp"], unit="s"),
+        "Open": quote["open"],
+        "High": quote["high"],
+        "Low": quote["low"],
+        "Close": quote["close"],
+        "Volume": quote.get("volume") or [0] * len(result["timestamp"])
+    })
+
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    return df.tail(100).reset_index(drop=True)
+
+
+def demo_prices():
+    rows = []
+    price = 0.6500
+
+    for i in range(100):
+        old = price
+        price += math.sin(i / 5) * 0.00012
+        price += math.sin(i / 2) * 0.00006
+        price += 0.000025
+        rows.append({
+            "Time": datetime.now() - timedelta(minutes=100-i),
+            "Open": old,
+            "High": max(old, price) + 0.00008,
+            "Low": min(old, price) - 0.00008,
+            "Close": price,
+            "Volume": 100 + i * 3
+        })
+
+    return pd.DataFrame(rows)
+
+
+def indicators(df):
+    df = df.copy()
+    df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
+    df["EMA21"] = df["Close"].ewm(span=21, adjust=False).mean()
+
+    change = df["Close"].diff()
+    gain = change.clip(lower=0).rolling(14).mean()
+    loss = (-change.clip(upper=0)).rolling(14).mean()
+
+    rs = gain / loss.replace(0, float("nan"))
+    df["RSI"] = 100 - (100 / (1 + rs))
+    df["RSI"] = df["RSI"].fillna(50)
+
+    df["Momentum"] = df["Close"].diff(5)
+    return df
+
+
+# ---------------- CANDLE CHART ----------------
+
+def make_chart(df):
+    width, height = 1000, 470
+    left, right = 65, 965
+    top, bottom = 30, 265
+
+    highest = df["High"].max()
+    lowest = df["Low"].min()
+    spread = max(highest - lowest, 0.00001)
+
+    def y(value):
+        return bottom - ((value - lowest) / spread) * (bottom-top)
+
+    def x(index):
+        return left + index * (right-left) / max(len(df)-1, 1)
+
+    parts = [
+        f'<svg viewBox="0 0 {width} {height}" '
+        'width="100%" xmlns="http://www.w3.org/2000/svg">',
+        '<rect width="100%" height="100%" fill="#111d2e"/>'
+    ]
+
+    # Price grid
+    for i in range(5):
+        yy = top + i * (bottom-top) / 4
+        parts.append(
+            f'<line x1="{left}" y1="{yy}" x2="{right}" y2="{yy}" '
+            'stroke="#34445b" stroke-dasharray="4 5"/>'
+        )
+
+    # Price labels
+    for i in range(5):
+        value = highest - i * spread / 4
+        parts.append(
+            f'<text x="5" y="{top+i*(bottom-top)/4+4}" '
+            'fill="#aab8ca" font-size="12">'
+            f'{value:.5f}</text>'
+        )
+
+    candle_width = max(3, min(11, 800 / len(df)))
+
+    for i, row in df.iterrows():
+        xx = x(i)
+        color = "#27d69a" if row["Close"] >= row["Open"] else "#f06479"
+
+        parts.append(
+            f'<line x1="{xx}" y1="{y(row["High"])}" '
+            f'x2="{xx}" y2="{y(row["Low"])}" '
+            f'stroke="{color}" stroke-width="2"/>'
+        )
+
+        body_top = y(max(row["Open"], row["Close"]))
+        body_bottom = y(min(row["Open"], row["Close"]))
+        body_height = max(2, body_bottom-body_top)
+
+        parts.append(
+            f'<rect x="{xx-candle_width/2}" y="{body_top}" '
+            f'width="{candle_width}" height="{body_height}" '
+            f'fill="{color}"/>'
+        )
+
+    # EMA lines
+    for column, color in [
+        ("EMA9", "#f5bd4f"),
+        ("EMA21", "#a88aff")
+    ]:
+        points = " ".join(
+            f'{x(i)},{y(row[column])}'
+            for i, row in df.iterrows()
+        )
+        parts.append(
+            f'<polyline points="{points}" fill="none" '
+            f'stroke="{color}" stroke-width="2.5"/>'
+        )
+
+    # Volume
+    max_volume = max(float(df["Volume"].max()), 1)
+    for i, row in df.iterrows():
+        xx = x(i)
+        bar_height = float(row["Volume"]) / max_volume * 40
+        color = "#27d69a" if row["Close"] >= row["Open"] else "#f06479"
+        parts.append(
+            f'<rect x="{xx-2}" y="{330-bar_height}" width="4" '
+            f'height="{bar_height}" fill="{color}" opacity=".65"/>'
+        )
+
+    # RSI
+    parts.append(
+        '<text x="10" y="365" fill="#b9a3ff" font-size="15">RSI (14)</text>'
+    )
+    parts.append(
+        '<line x1="65" y1="405" x2="965" y2="405" '
+        'stroke="#53647c" stroke-dasharray="5 5"/>'
+    )
+
+    rsi_points = " ".join(
+        f'{x(i)},{450-(row["RSI"]/100)*70}'
+        for i, row in df.iterrows()
+    )
+    parts.append(
+        f'<polyline points="{rsi_points}" fill="none" '
+        'stroke="#b9a3ff" stroke-width="2.5"/>'
+    )
+
+    parts.append(
+        '<text x="10" y="415" fill="#aab8ca" font-size="12">30</text>'
+        '<text x="10" y="385" fill="#aab8ca" font-size="12">70</text>'
+    )
+    parts.append('</svg>')
+
+    return "".join(parts)
+
+
+# ---------------- SIDEBAR ----------------
+
+st.sidebar.title("⚙️ Trading Controls")
+
+pair = st.sidebar.selectbox("Choose market", list(PAIRS.keys()))
+interval = st.sidebar.selectbox(
+    "Chart timeframe",
+    ["1m", "5m", "15m"]
+)
+
+st.sidebar.divider()
+st.sidebar.subheader("Paper Trading")
+
+amount = st.sidebar.number_input(
+    "Trade amount ($)",
+    min_value=1.0,
+    max_value=1000.0,
+    value=5.0,
+    step=1.0
+)
+
+duration = st.sidebar.selectbox(
+    "Trade duration",
+    [30, 60, 180, 300],
+    format_func=lambda x: f"{x} seconds"
+)
+
+st.sidebar.caption("Simulation only. No real orders are sent.")
+
+# ---------------- LOAD DATA ----------------
+
+if st.sidebar.button("🔄 Refresh market data", use_container_width=True):
+    get_prices.clear()
 
 try:
-    market = get_market()
-    market_df = pd.DataFrame(market)
-    if market_df.empty:
-        raise ValueError("The market data provider returned no coins.")
-except Exception as exc:
-    st.error(
-        "Couldn't retrieve live market data right now. The free public data service "
-        "may be busy or temporarily unavailable. Try Refresh in a minute."
-    )
-    st.caption(f"Technical detail: {exc}")
-    st.stop()
+    prices = get_prices(pair, interval)
+    data_source = "External market feed"
+except Exception:
+    prices = demo_prices()
+    data_source = "DEMO DATA — live feed unavailable"
 
-# Paper portfolio is stored only in this browser session.
-if "paper_cash" not in st.session_state:
-    st.session_state.paper_cash = 10000.0
-if "paper_positions" not in st.session_state:
-    st.session_state.paper_positions = {}
-if "paper_log" not in st.session_state:
-    st.session_state.paper_log = []
+df = indicators(prices)
+last = df.iloc[-1]
+price = float(last["Close"])
+rsi = float(last["RSI"])
 
-coin_options = {
-    f"{row['name']} ({row['symbol'].upper()})": row
-    for _, row in market_df.iterrows()
-}
-selected_label = st.sidebar.selectbox("Choose a coin", list(coin_options.keys()))
-selected = coin_options[selected_label]
-coin_id = selected["id"]
-price = float(selected["current_price"] or 0)
-change_24h = float(selected.get("price_change_percentage_24h") or 0)
+if last["EMA9"] > last["EMA21"] and rsi > 50:
+    signal = "UP"
+elif last["EMA9"] < last["EMA21"] and rsi < 50:
+    signal = "DOWN"
+else:
+    signal = "WAIT"
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("Paper trading controls")
-st.sidebar.caption("These controls only simulate trades in this session.")
-trade_amount = st.sidebar.number_input(
-    "Paper trade amount (USD)", min_value=10.0, max_value=100000.0,
-    value=250.0, step=25.0
+# ---------------- HEADER ----------------
+
+st.title("📈 BINODEX AI TRADING TERMINAL")
+st.caption("Candlestick charts • EMA • RSI • UP/DOWN paper trading")
+
+st.warning(
+    "PAPER TRADING ONLY. This dashboard does not connect to Binodex "
+    "or place real-money orders. External market prices are not "
+    "Binodex OTC quotes."
 )
 
-if st.sidebar.button("🟢 Paper BUY", use_container_width=True):
-    if price <= 0:
-        st.sidebar.error("No valid price available.")
-    elif trade_amount > st.session_state.paper_cash:
-        st.sidebar.error("Not enough paper cash.")
-    else:
-        qty = trade_amount / price
-        pos = st.session_state.paper_positions.get(coin_id, {"name": selected["name"], "qty": 0.0, "cost": 0.0})
-        pos["qty"] += qty
-        pos["cost"] += trade_amount
-        st.session_state.paper_positions[coin_id] = pos
-        st.session_state.paper_cash -= trade_amount
-        st.session_state.paper_log.insert(0, {
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "side": "BUY", "coin": selected["symbol"].upper(),
-            "amount": trade_amount, "price": price
-        })
-        st.sidebar.success("Paper buy recorded.")
+st.caption(f"Market: {pair} | Data: {data_source}")
 
-if st.sidebar.button("🔴 Paper SELL ALL", use_container_width=True):
-    pos = st.session_state.paper_positions.get(coin_id)
-    if not pos or pos["qty"] <= 0:
-        st.sidebar.error("No paper position in this coin.")
-    else:
-        proceeds = pos["qty"] * price
-        st.session_state.paper_cash += proceeds
-        st.session_state.paper_log.insert(0, {
-            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "side": "SELL", "coin": selected["symbol"].upper(),
-            "amount": proceeds, "price": price
-        })
-        del st.session_state.paper_positions[coin_id]
-        st.sidebar.success("Paper position closed.")
+# ---------------- METRICS ----------------
 
-# Calculate portfolio value from currently available prices.
-positions_value = 0.0
-position_rows = []
-for pid, pos in st.session_state.paper_positions.items():
-    current = market_df.loc[market_df["id"] == pid]
-    if not current.empty:
-        current_price = float(current.iloc[0]["current_price"] or 0)
-        value = pos["qty"] * current_price
-        positions_value += value
-        position_rows.append({
-            "Coin": pos["name"],
-            "Quantity": pos["qty"],
-            "Cost basis": pos["cost"],
-            "Current value": value,
-            "Unrealized P/L": value - pos["cost"],
-        })
+c1, c2, c3, c4 = st.columns(4)
 
-portfolio_total = st.session_state.paper_cash + positions_value
-pnl = portfolio_total - 10000.0
+c1.metric("Current price", f"{price:.5f}")
+c2.metric("RSI (14)", f"{rsi:.1f}")
+c3.metric("EMA 9", f"{last['EMA9']:.5f}")
+c4.metric("EMA 21", f"{last['EMA21']:.5f}")
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Selected price", money(price), f"{change_24h:+.2f}% (24h)")
-m2.metric("Paper cash", money(st.session_state.paper_cash))
-m3.metric("Paper portfolio", money(portfolio_total))
-m4.metric("Paper P/L", money(pnl), f"{(pnl/10000)*100:+.2f}%")
+# ---------------- CHART ----------------
 
-left, right = st.columns([1.6, 1])
-with left:
-    st.subheader(f"{selected['name']} price history")
-    try:
-        history = get_history(coin_id, 7)
-        if history.empty:
-            st.info("No chart history is available for this coin.")
-        else:
-            history["Time"] = pd.to_datetime(history["timestamp"], unit="ms")
-            chart_df = history.set_index("Time")[["price"]]
-            st.line_chart(chart_df, height=300)
-    except Exception:
-        st.info("Price history is temporarily unavailable. Current market data is shown above.")
+st.subheader(f"{pair} — Candlestick Chart")
 
-with right:
-    st.subheader("AI-style market signal")
-    try:
-        prices = history["price"].astype(float)
-        short_avg = prices.tail(12).mean()
-        long_avg = prices.tail(36).mean()
-        if short_avg > long_avg * 1.003:
-            signal = "BUY BIAS"
-            explanation = "Recent average price is above the longer average."
-        elif short_avg < long_avg * 0.997:
-            signal = "SELL / AVOID BIAS"
-            explanation = "Recent average price is below the longer average."
-        else:
-            signal = "NEUTRAL"
-            explanation = "The short and longer averages are close together."
-        st.subheader(signal)
-        st.write(explanation)
-        st.caption("Simple moving-average comparison; not machine learning and not a guarantee.")
-    except Exception:
-        st.info("Signal unavailable until enough price history loads.")
+st.markdown(
+    f'<div style="background:#111d2e;padding:12px;'
+    f'border-radius:12px">{make_chart(df)}</div>',
+    unsafe_allow_html=True
+)
 
-st.subheader("Top crypto market")
-display_cols = ["market_cap_rank", "name", "symbol", "current_price", "price_change_percentage_24h", "market_cap"]
-table = market_df[display_cols].copy()
-table.columns = ["Rank", "Coin", "Symbol", "Price (USD)", "24h change (%)", "Market cap (USD)"]
-st.dataframe(table, use_container_width=True, hide_index=True)
+st.markdown(
+    "🟡 EMA 9 &nbsp;&nbsp; 🟣 EMA 21 &nbsp;&nbsp; "
+    "🟢 Bullish candle &nbsp;&nbsp; 🔴 Bearish candle"
+)
 
-st.subheader("Paper portfolio positions")
-if position_rows:
-    st.dataframe(pd.DataFrame(position_rows), use_container_width=True, hide_index=True)
+# ---------------- SIGNAL ----------------
+
+st.subheader("AI-style Market Signal")
+
+if signal == "UP":
+    st.success("🟢 UP BIAS — EMA and RSI agree")
+elif signal == "DOWN":
+    st.error("🔴 DOWN BIAS — EMA and RSI agree")
 else:
-    st.info("No open paper positions yet. Use the sidebar to simulate a buy.")
-
-st.subheader("Paper trade history")
-if st.session_state.paper_log:
-    st.dataframe(pd.DataFrame(st.session_state.paper_log), use_container_width=True, hide_index=True)
-else:
-    st.caption("No simulated trades have been recorded.")
-
-if st.button("↻ Refresh market data"):
-    st.cache_data.clear()
-    st.rerun()
+    st.warning("🟡 WAIT — No clear agreement")
 
 st.caption(
-    "Data source: CoinGecko public API. Prices may be delayed or unavailable. "
-    "Paper positions reset when the app session is reset. No exchange account or API key is used."
+    "Rule-based indicators, not a trained AI model or a guarantee "
+    "of future price direction."
+)
+
+# ---------------- PAPER TRADES ----------------
+
+if "trades" not in st.session_state:
+    st.session_state.trades = []
+
+if "balance" not in st.session_state:
+    st.session_state.balance = 100.0
+
+st.divider()
+st.subheader("Paper Trading Controls")
+
+b1, b2 = st.columns(2)
+
+with b1:
+    st.markdown("### 🟢 UP")
+    if st.button("▲ PAPER BUY / UP", use_container_width=True):
+        st.session_state.trades.append({
+            "Direction": "UP",
+            "Entry": price,
+            "Amount": amount,
+            "Expiry": datetime.now(timezone.utc) + timedelta(seconds=duration),
+            "Status": "OPEN",
+            "P/L": 0.0
+        })
+        st.success("Paper UP trade opened.")
+
+with b2:
+    st.markdown("### 🔴 DOWN")
+    if st.button("▼ PAPER SELL / DOWN", use_container_width=True):
+        st.session_state.trades.append({
+            "Direction": "DOWN",
+            "Entry": price,
+            "Amount": amount,
+            "Expiry": datetime.now(timezone.utc) + timedelta(seconds=duration),
+            "Status": "OPEN",
+            "P/L": 0.0
+        })
+        st.success("Paper DOWN trade opened.")
+
+# Settle expired simulations on the next refresh/rerun
+now = datetime.now(timezone.utc)
+
+for trade in st.session_state.trades:
+    if trade["Status"] == "OPEN" and now >= trade["Expiry"]:
+        won = (
+            price > trade["Entry"]
+            if trade["Direction"] == "UP"
+            else price < trade["Entry"]
+        )
+
+        trade["Status"] = "WIN" if won else "LOSS"
+        trade["P/L"] = (
+            trade["Amount"] * 0.95
+            if won else -trade["Amount"]
+        )
+        st.session_state.balance += trade["P/L"]
+
+# ---------------- RESULTS ----------------
+
+trades = st.session_state.trades
+closed = [t for t in trades if t["Status"] != "OPEN"]
+open_trades = [t for t in trades if t["Status"] == "OPEN"]
+
+wins = sum(t["Status"] == "WIN" for t in closed)
+total_pl = sum(t["P/L"] for t in closed)
+
+a, b, c, d = st.columns(4)
+
+a.metric("Paper balance", f"${st.session_state.balance:.2f}")
+b.metric("Closed trades", len(closed))
+c.metric("Wins", wins)
+d.metric("Paper P/L", f"${total_pl:+.2f}")
+
+st.subheader("Open Positions")
+
+if open_trades:
+    for trade in open_trades:
+        st.info(
+            f'{trade["Direction"]} | Entry: {trade["Entry"]:.5f} | '
+            f'Amount: ${trade["Amount"]:.2f} | '
+            f'Expiry: {trade["Expiry"].strftime("%H:%M:%S UTC")}'
+        )
+    st.caption("Refresh market data to check for expired trades.")
+else:
+    st.write("No open paper positions.")
+
+st.subheader("Trade History")
+
+if trades:
+    history = pd.DataFrame([
+        {
+            "Direction": t["Direction"],
+            "Entry": round(t["Entry"], 5),
+            "Amount": t["Amount"],
+            "Status": t["Status"],
+            "P/L": round(t["P/L"], 2)
+        }
+        for t in reversed(trades)
+    ])
+    st.dataframe(history, use_container_width=True)
+else:
+    st.write("Your simulated trade history will appear here.")
+
+st.caption(
+    "Simulation uses a hypothetical 95% payout. "
+    "Results do not represent actual Binodex execution or returns."
 )
