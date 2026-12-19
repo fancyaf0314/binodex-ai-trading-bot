@@ -135,7 +135,7 @@ st.dataframe(table, use_container_width=True, hide_index=True)
 active = [r for r in results if r["Signal"] in ("UP", "DOWN")]
 st.subheader("Best current setups")
 
-  if active:
+if active:
      active.sort(key=lambda x: int(x["Strength (rule score)"].replace("%", "")), reverse=True)
      for item in active:
         st.write(f"**{item['Pair']} — {item['Signal']}**")
