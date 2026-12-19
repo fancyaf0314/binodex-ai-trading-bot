@@ -135,11 +135,13 @@ st.dataframe(table, use_container_width=True, hide_index=True)
 active = [r for r in results if r["Signal"] in ("UP", "DOWN")]
 st.subheader("Best current setups")
 
-if active:
-        active.sort(key=lambda x: int(x["Strength (rule score)"].replace("%", "")), reverse=True)
+  if active:
+     active.sort(key=lambda x: int(x["Strength (rule score)"].replace("%", "")), reverse=True)
+     for item in active:
         st.write(f"**{item['Pair']} — {item['Signal']}**")
         st.write(f"Rule score: {item['Strength (rule score)']} | Price: {item['Price']}")
         st.caption(item["Analysis"])
+
 else:
     st.info("No strong setups right now. WAIT is a valid signal.")
 
